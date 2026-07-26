@@ -1,0 +1,91 @@
+# File Diff Wizard
+
+A local, dependency-free project audit tool: diff comparison + static bug
+detection + summarization + suggestions, in one consolidated report.
+
+No API keys, no `pip install` — pure Python 3 standard library.
+
+## Usage
+
+```bash
+cd ~/file_diff_wizard
+
+# Audit up to 4 individual files
+./file_diff_wizard.py app.py utils.py
+
+# Scan an entire project directory
+./file_diff_wizard.py ./myproject
+
+# Compare two versions of a file
+./file_diff_wizard.py old_version.py new_version.py --diff
+
+# Compare two directory trees
+./file_diff_wizard.py ./v1 ./v2 --diff
+
+# Diff a git repo's working tree against HEAD
+./file_diff_wizard.py ./myproject --git
+
+# ...or staged changes only
+./file_diff_wizard.py ./myproject --git --staged
+
+# JSON or HTML output
+./file_diff_wizard.py ./myproject --format json --output report.json
+./file_diff_wizard.py ./myproject --format html --output report.html
+
+# Only show Warning+ severity, High confidence findings
+./file_diff_wizard.py ./myproject --min-severity warning --min-confidence high
+
+# Full detail with code snippets
+./file_diff_wizard.py ./myproject --details
+```
+
+Run `./file_diff_wizard.py --help` for the full option list.
+
+Exit code is `2` if any Critical-severity issue was found, `1` on a usage/read
+error, `0` otherwise — handy for CI gating.
+
+## What it checks
+
+- **Security**: hardcoded secrets/API keys, AWS access keys, embedded private
+  keys, `eval`/`exec` usage, SQL string concatenation, unsanitized `innerHTML`.
+- **Logic**: bare `except:`, overly broad `except Exception:`, mutable default
+  arguments (Python), loose `==`/`!=` (JS/TS).
+- **Anti-patterns**: wildcard imports, very long functions.
+- **Maintenance**: unused imports (Python, via `ast`), TODO/FIXME/HACK markers.
+- **Style**: leftover `print`/`console.log` debug statements.
+
+Python files get extra precision via the `ast` module (real syntax tree, not
+just regex). Other languages (`.js/.ts/.java/.go/.rb/.php/.c/.cpp/.cs/.rs/.sh`)
+are covered by pattern-based rules.
+
+Each finding has a severity (Critical/Warning/Info) and a confidence
+(High/Medium/Low) — use `--min-confidence high` if you only want the
+high-signal results ("honest truth first").
+
+## Layout
+
+```
+file_diff_wizard.py      # CLI entry point
+wizard/
+  scanner.py              # file discovery / project walking
+  diff_analyzer.py        # file/dir/git diff comparison
+  bug_rules.py            # regex + AST-based bug detection rules
+  summarizer.py           # loc/function/class/complexity summary
+  report.py               # text / JSON / HTML report rendering
+```
+
+## Extending
+
+Add a new rule to `REGEX_RULES` in `wizard/bug_rules.py` (pattern, category,
+severity, message, suggestion, confidence). For Python-specific checks that
+need real syntax awareness, add a `visit_*` method to `_PyVisitor` in the same
+file.
+
+## Notes
+
+- This is a static, local heuristic tool — not a replacement for `semgrep`,
+  `bandit`, `eslint`, etc. It's intentionally dependency-free and fast for a
+  first-pass audit; false positives are possible, especially on the
+  regex-based (non-Python) rules. Confidence levels are there to help you
+  triage.
+- No LLM/network calls are made anywhere in this tool.
