@@ -81,6 +81,16 @@ severity, message, suggestion, confidence). For Python-specific checks that
 need real syntax awareness, add a `visit_*` method to `_PyVisitor` in the same
 file.
 
+## Contributing
+
+MIT licensed — fork it, modify it, use it in your own projects, no need to
+ask. PRs and issues are welcome.
+
+Ideas for enhancement: more language-specific rule sets, a `pyproject.toml`
+config file for tuning severities/confidence per project, pre-commit hook
+integration, an optional LLM-backed suggestion mode behind a flag (keeping the
+current stdlib-only path as the default).
+
 ## Notes
 
 - This is a static, local heuristic tool — not a replacement for `semgrep`,
