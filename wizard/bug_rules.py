@@ -2,7 +2,9 @@
 
 import ast
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
+from .masking import mask_code
 
 CRITICAL, WARNING, INFO = "Critical", "Warning", "Info"
 SEVERITY_ORDER = {CRITICAL: 0, WARNING: 1, INFO: 2}
@@ -34,6 +36,7 @@ class Rule:
     confidence: str = "Medium"
     extensions: tuple = ()  # empty = applies to all source files
     flags: int = 0
+    code_only: bool = False  # True = ignore matches inside comments and string literals
 
     def __post_init__(self):
         self.regex = re.compile(self.pattern, self.flags)
@@ -42,7 +45,9 @@ class Rule:
 REGEX_RULES = [
     Rule(
         name="hardcoded-secret",
-        pattern=r"""(?i)\b(api[_-]?key|secret|password|passwd|token|access[_-]?key)\b\s*[:=]\s*['"][A-Za-z0-9\-_/+=]{8,}['"]""",
+        # Matches the keyword alone or as the end of a longer name (DB_PASSWORD,
+        # client_secret, "apiKey": ...), assigned a literal of 8+ characters.
+        pattern=r"""(?i)\b\w*?(api[_-]?key|secret|password|passwd|token|access[_-]?key)['"]?\s*[:=]\s*['"][A-Za-z0-9\-_/+=.!@#$%^&*~]{8,}['"]""",
         category="Security", severity=CRITICAL,
         message="Possible hardcoded credential/secret",
         suggestion="Move the value to an environment variable or secrets manager; never commit literal credentials.",
@@ -66,13 +71,16 @@ REGEX_RULES = [
         confidence="High",
     ),
     Rule(
-        name="eval-usage",
-        pattern=r"\b(eval|exec)\s*\(",
+        # JS/TS only (Python uses the AST check below). Excludes method calls
+        # such as regex.exec(...) and child_process.exec(...).
+        name="eval-usage-js",
+        pattern=r"(?<![\w$.])(eval\s*\(|new\s+Function\s*\()",
         category="Security", severity=CRITICAL,
-        message="Use of eval()/exec() can allow arbitrary code execution",
-        suggestion="Avoid eval/exec on any input that could be influenced by a user; use ast.literal_eval or explicit parsing instead.",
+        message="Use of eval()/new Function() can allow arbitrary code execution",
+        suggestion="Avoid eval/new Function on any input that could be influenced by a user; use JSON.parse or explicit parsing instead.",
         confidence="Medium",
-        extensions=(".py", ".js", ".jsx", ".ts", ".tsx"),
+        extensions=(".js", ".jsx", ".mjs", ".ts", ".tsx"),
+        code_only=True,
     ),
     Rule(
         name="sql-string-concat",
@@ -90,16 +98,8 @@ REGEX_RULES = [
         message="Direct innerHTML assignment can enable XSS if the value is not sanitized",
         suggestion="Use textContent for plain text, or sanitize HTML (e.g. DOMPurify) before assigning innerHTML.",
         confidence="Low",
-        extensions=(".js", ".jsx", ".ts", ".tsx"),
-    ),
-    Rule(
-        name="bare-except",
-        pattern=r"^\s*except\s*:\s*$",
-        category="Logic", severity=WARNING,
-        message="Bare 'except:' swallows all exceptions, including KeyboardInterrupt/SystemExit",
-        suggestion="Catch a specific exception type, e.g. 'except ValueError:' or at least 'except Exception:'.",
-        confidence="High",
-        extensions=(".py",), flags=re.MULTILINE,
+        extensions=(".js", ".jsx", ".mjs", ".ts", ".tsx"),
+        code_only=True,
     ),
     Rule(
         name="console-debug",
@@ -108,7 +108,8 @@ REGEX_RULES = [
         message="Debug console statement left in code",
         suggestion="Remove or replace with a proper logger before shipping.",
         confidence="High",
-        extensions=(".js", ".jsx", ".ts", ".tsx"),
+        extensions=(".js", ".jsx", ".mjs", ".ts", ".tsx"),
+        code_only=True,
     ),
     Rule(
         name="print-debug",
@@ -118,6 +119,7 @@ REGEX_RULES = [
         suggestion="Remove or replace with the 'logging' module.",
         confidence="Low",
         extensions=(".py",), flags=re.MULTILINE,
+        code_only=True,
     ),
     Rule(
         name="todo-marker",
@@ -129,12 +131,13 @@ REGEX_RULES = [
     ),
     Rule(
         name="loose-equality-js",
-        pattern=r"[^=!<>]==[^=]|[^!]!=[^=]",
+        pattern=r"[^=!<>]==[^=]|[^!=]!=[^=]",
         category="Logic", severity=INFO,
         message="Loose equality (==/!=) can trigger surprising type coercion",
         suggestion="Prefer strict equality (===/!==) unless coercion is explicitly intended.",
         confidence="Low",
-        extensions=(".js", ".jsx", ".ts", ".tsx"),
+        extensions=(".js", ".jsx", ".mjs", ".ts", ".tsx"),
+        code_only=True,
     ),
 ]
 
@@ -147,11 +150,17 @@ def _snippet(lines, lineno, width=1):
 
 def run_regex_rules(path, text, ext):
     lines = text.splitlines()
+    masked = None
     issues = []
     for rule in REGEX_RULES:
         if rule.extensions and ext not in rule.extensions:
             continue
-        for m in rule.regex.finditer(text):
+        haystack = text
+        if rule.code_only:
+            if masked is None:
+                masked = mask_code(text, ext)
+            haystack = masked
+        for m in rule.regex.finditer(haystack):
             lineno = text.count("\n", 0, m.start()) + 1
             issues.append(Issue(
                 file=path, line=lineno, category=rule.category, severity=rule.severity,
@@ -186,6 +195,8 @@ class _PyVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node):
+        if node.module == "__future__":
+            return  # compiler directives, never "used" by name
         if any(a.name == "*" for a in node.names):
             self._add(node, "Anti-pattern", WARNING,
                        f"Wildcard import from '{node.module}' pollutes the namespace and hides where names come from",
@@ -200,7 +211,21 @@ class _PyVisitor(ast.NodeVisitor):
         self.used_names.add(node.id)
         self.generic_visit(node)
 
-    def visit_Attribute(self, node):
+    def visit_Assign(self, node):
+        # Names listed in __all__ are re-exports, so count them as used.
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        self.used_names.add(elt.value)
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+            self._add(node, "Security", CRITICAL,
+                      f"Use of {node.func.id}() can allow arbitrary code execution",
+                      "Avoid eval/exec on any input that could be influenced by a user; use ast.literal_eval or explicit parsing instead.",
+                      confidence="Medium")
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node):
@@ -220,7 +245,7 @@ class _PyVisitor(ast.NodeVisitor):
                 self._add(node, "Logic", WARNING,
                           f"Mutable default argument in function '{node.name}' is shared across calls",
                           "Use 'None' as the default and create the list/dict/set inside the function body.",
-                          alternative="def f(x=None):\n    x = x or []",
+                          alternative="def f(x=None):\n    if x is None:\n        x = []",
                           confidence="High")
 
     def visit_FunctionDef(self, node):

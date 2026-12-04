@@ -8,7 +8,7 @@ No API keys, no `pip install` — pure Python 3 standard library.
 ## Usage
 
 ```bash
-cd ~/file_diff_wizard
+cd file_diff_wizard   # wherever you cloned it
 
 # Audit up to 4 individual files
 ./file_diff_wizard.py app.py utils.py
@@ -41,13 +41,19 @@ cd ~/file_diff_wizard
 
 Run `./file_diff_wizard.py --help` for the full option list.
 
-Exit code is `2` if any Critical-severity issue was found, `1` on a usage/read
-error, `0` otherwise — handy for CI gating.
+Exit codes, handy for CI gating:
+
+| Code | Meaning |
+|------|---------|
+| `0`  | No Critical-severity issue found |
+| `1`  | Usage error (bad flag, missing path, nothing to scan) |
+| `2`  | At least one Critical-severity issue found |
 
 ## What it checks
 
 - **Security**: hardcoded secrets/API keys, AWS access keys, embedded private
-  keys, `eval`/`exec` usage, SQL string concatenation, unsanitized `innerHTML`.
+  keys, `eval`/`exec` (Python) and `eval`/`new Function` (JS/TS), SQL string
+  concatenation, unsanitized `innerHTML`.
 - **Logic**: bare `except:`, overly broad `except Exception:`, mutable default
   arguments (Python), loose `==`/`!=` (JS/TS).
 - **Anti-patterns**: wildcard imports, very long functions.
@@ -55,7 +61,8 @@ error, `0` otherwise — handy for CI gating.
 - **Style**: leftover `print`/`console.log` debug statements.
 
 Python files get extra precision via the `ast` module (real syntax tree, not
-just regex). Other languages (`.js/.ts/.java/.go/.rb/.php/.c/.cpp/.cs/.rs/.sh`)
+just regex). Code-only rules such as `eval`, `console.log`, `print` and loose
+equality ignore matches inside comments and string literals. Other languages (`.js/.ts/.java/.go/.rb/.php/.c/.cpp/.cs/.rs/.sh`)
 are covered by pattern-based rules.
 
 Each finding has a severity (Critical/Warning/Info) and a confidence
@@ -74,10 +81,21 @@ wizard/
   report.py               # text / JSON / HTML report rendering
 ```
 
+## Running the tests
+
+```bash
+python -m pip install pytest
+python -m pytest
+```
+
+CI runs the suite on Linux, macOS and Windows, and also audits the tool's own
+source, failing on any Critical finding.
+
 ## Extending
 
 Add a new rule to `REGEX_RULES` in `wizard/bug_rules.py` (pattern, category,
-severity, message, suggestion, confidence). For Python-specific checks that
+severity, message, suggestion, confidence). Set `code_only=True` if the rule
+should skip comments and strings. For Python-specific checks that
 need real syntax awareness, add a `visit_*` method to `_PyVisitor` in the same
 file.
 

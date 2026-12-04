@@ -35,9 +35,8 @@ def build_report_data(files, issues, project_summary, diff_result=None, top_n=5,
     suggestions = []
     seen = set()
     for issue in sorted_issues:
-        key = (issue.category, issue.suggestion)
-        if key not in seen:
-            seen.add(key)
+        if issue.suggestion not in seen:
+            seen.add(issue.suggestion)
             suggestions.append(issue.suggestion)
 
     data = {
