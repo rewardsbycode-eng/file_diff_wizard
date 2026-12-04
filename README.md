@@ -22,8 +22,11 @@ cd file_diff_wizard   # wherever you cloned it
 # Compare two directory trees
 ./file_diff_wizard.py ./v1 ./v2 --diff
 
-# Diff a git repo's working tree against HEAD
+# Diff a git repo's working tree (including new, untracked files) against HEAD
 ./file_diff_wizard.py ./myproject --git
+
+# Show the line-by-line diff too, and report issues anywhere in changed files
+./file_diff_wizard.py ./myproject --git --show-diff --all-lines
 
 # ...or staged changes only
 ./file_diff_wizard.py ./myproject --git --staged
@@ -40,6 +43,21 @@ cd file_diff_wizard   # wherever you cloned it
 ```
 
 Run `./file_diff_wizard.py --help` for the full option list.
+
+### How diff modes work
+
+With `--diff` or `--git`, only the files that changed are analyzed, and only
+issues on lines that were added or changed are reported, like a pull request
+review. The report lists each changed file with its status and line counts,
+and says how many more issues sit on unchanged lines of those files. Add
+`--all-lines` to include them. `--git` on a subfolder only looks at changes
+under that folder, and includes new untracked files unless you pass
+`--no-untracked`. JSON output includes every file's unified diff and changed
+line numbers; HTML output shows each file's diff in a collapsible block.
+
+Note: an issue caused by a change on another line (for example, deleting the
+last use of an import) is not reported in changed-lines mode, because the
+import line itself didn't change. Use `--all-lines` to catch those.
 
 Exit codes, handy for CI gating:
 
