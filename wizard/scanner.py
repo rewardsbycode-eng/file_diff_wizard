@@ -5,8 +5,12 @@ import os
 SKIP_DIRS = {
     ".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build",
     ".idea", ".vscode", ".next", "target", "vendor", ".mypy_cache", ".pytest_cache",
-    "coverage", ".tox", "egg-info",
+    "coverage", ".tox",
 }
+
+
+def _skip_dir(name):
+    return name in SKIP_DIRS or name.startswith(".git") or name.endswith(".egg-info")
 
 # extension -> language label, used by the summarizer/bug rules to pick checks
 LANGUAGES = {
@@ -26,17 +30,21 @@ def language_of(path):
 
 
 def walk_project(root, max_files=200):
-    """Recursively collect source files under root, skipping noisy directories."""
+    """Recursively collect source files under root, skipping noisy directories.
+
+    Returns (files, truncated) where truncated is True only if more than
+    max_files source files exist.
+    """
     collected = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git")]
+        dirnames[:] = sorted(d for d in dirnames if not _skip_dir(d))
         for fname in sorted(filenames):
             full = os.path.join(dirpath, fname)
             if is_source_file(full):
-                collected.append(full)
                 if len(collected) >= max_files:
-                    return collected
-    return collected
+                    return collected, True
+                collected.append(full)
+    return collected, False
 
 
 def resolve_targets(paths, max_files=200, max_explicit_files=4, force=False):
@@ -50,8 +58,8 @@ def resolve_targets(paths, max_files=200, max_explicit_files=4, force=False):
     files = []
     for p in paths:
         if os.path.isdir(p):
-            found = walk_project(p, max_files=max_files)
-            if len(found) >= max_files:
+            found, truncated = walk_project(p, max_files=max_files)
+            if truncated:
                 warnings.append(f"Directory scan capped at {max_files} files under '{p}' "
                                  f"(use --max-files to raise this).")
             files.extend(found)
@@ -59,12 +67,6 @@ def resolve_targets(paths, max_files=200, max_explicit_files=4, force=False):
             files.append(p)
         else:
             warnings.append(f"Path not found, skipping: {p}")
-
-    explicit_mode = all(os.path.isfile(p) for p in paths if os.path.exists(p)) and len(paths) <= max_explicit_files
-    if explicit_mode and not force and len(files) > max_explicit_files:
-        warnings.append(f"More than {max_explicit_files} files given; analyzing first "
-                         f"{max_explicit_files} (use --force to analyze all).")
-        files = files[:max_explicit_files]
 
     # de-dup while preserving order
     seen = set()
@@ -74,4 +76,10 @@ def resolve_targets(paths, max_files=200, max_explicit_files=4, force=False):
         if rf not in seen:
             seen.add(rf)
             unique.append(f)
+
+    explicit_mode = not any(os.path.isdir(p) for p in paths)
+    if explicit_mode and not force and len(unique) > max_explicit_files:
+        warnings.append(f"{len(unique)} files given; analyzing the first "
+                        f"{max_explicit_files} (use --force to analyze all).")
+        unique = unique[:max_explicit_files]
     return unique, warnings

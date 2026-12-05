@@ -30,7 +30,7 @@ from wizard import bug_rules, diff_analyzer, report, scanner, summarizer
 
 def read_text(path):
     try:
-        with open(path, "r", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
             return fh.read()
     except (IsADirectoryError, FileNotFoundError, PermissionError) as e:
         print(f"warning: could not read {path}: {e}", file=sys.stderr)
@@ -51,8 +51,20 @@ def analyze_files(files):
     return all_issues, proj_summary
 
 
+EXIT_OK, EXIT_ERROR, EXIT_CRITICAL = 0, 1, 2
+
+
+class _ArgParser(argparse.ArgumentParser):
+    """argparse exits with 2 on bad arguments, which would collide with the
+    "Critical issue found" exit code. Use 1 for every usage error instead."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def build_arg_parser():
-    p = argparse.ArgumentParser(
+    p = _ArgParser(
         prog="file_diff_wizard.py",
         description="Audit wizard: diff, summarize, find bugs, and suggest fixes for source files/projects.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -78,7 +90,21 @@ def build_arg_parser():
 
 
 def main(argv=None):
-    args = build_arg_parser().parse_args(argv)
+    # Windows consoles often use a legacy code page that can't print the report's
+    # box-drawing characters and icons; replace them instead of crashing.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.staged and not args.git:
+        parser.error("--staged only works together with --git.")
+    if args.git and args.diff:
+        parser.error("--git and --diff can't be used together.")
 
     min_severity = args.min_severity.capitalize()
     min_confidence = args.min_confidence.capitalize()
@@ -92,13 +118,12 @@ def main(argv=None):
             diff_result = diff_analyzer.diff_git(repo_path, staged=args.staged)
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
-            return 1
+            return EXIT_ERROR
         files, w = scanner.resolve_targets([repo_path], max_files=args.max_files, force=True)
         warnings.extend(w)
     elif args.diff:
         if len(args.paths) != 2:
-            print("error: --diff requires exactly two paths (before and after).", file=sys.stderr)
-            return 1
+            parser.error("--diff requires exactly two paths (before and after).")
         a, b = args.paths
         if os.path.isdir(a) and os.path.isdir(b):
             diff_result = diff_analyzer.diff_directories(a, b)
@@ -112,8 +137,10 @@ def main(argv=None):
         warnings.extend(w)
 
     if not files:
+        for w in warnings:
+            print(f"note: {w}", file=sys.stderr)
         print("error: no source files found to analyze.", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
     issues, proj_summary = analyze_files(files)
 
@@ -130,14 +157,14 @@ def main(argv=None):
         output = report.render_text(data, show_snippets=args.details)
 
     if args.output:
-        with open(args.output, "w") as fh:
+        with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(output)
         print(f"Report written to {args.output}")
     else:
         print(output)
 
     has_critical = data["counts"]["Critical"] > 0
-    return 2 if has_critical else 0
+    return EXIT_CRITICAL if has_critical else EXIT_OK
 
 
 if __name__ == "__main__":

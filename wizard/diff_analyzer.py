@@ -36,7 +36,7 @@ class DiffResult:
 
 def _read(path):
     try:
-        with open(path, "r", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
             return fh.read().splitlines(keepends=True)
     except (IsADirectoryError, FileNotFoundError):
         return []
