@@ -28,7 +28,7 @@ def _counts(issues):
 
 
 def build_report_data(files, issues, project_summary, diff_result=None, top_n=5,
-                       min_severity="Info", min_confidence="Low", warnings=None):
+                       min_severity="Info", min_confidence="Low", warnings=None, hidden_unchanged=0):
     sorted_issues = _sorted_issues(issues, min_severity, min_confidence)
     counts = _counts(sorted_issues)
 
@@ -81,11 +81,25 @@ def build_report_data(files, issues, project_summary, diff_result=None, top_n=5,
             "removed": diff_result.removed,
             "net": diff_result.net,
             "files_changed": len(diff_result.file_diffs),
+            # Issues dropped because they sit on lines this diff didn't touch (0 with --all-lines).
+            "issues_on_unchanged_lines": hidden_unchanged,
+            "files": [
+                {
+                    "path": fd.path_after if fd.status != "removed" else fd.path_before,
+                    "path_before": fd.path_before,
+                    "status": fd.status,
+                    "added": fd.added,
+                    "removed": fd.removed,
+                    "changed_lines": sorted(fd.changed_lines),
+                    "unified": fd.unified,
+                }
+                for fd in diff_result.file_diffs
+            ],
         }
     return data
 
 
-def render_text(data, show_snippets=False):
+def render_text(data, show_snippets=False, show_diff=False):
     lines = []
     W = 63
     lines.append("=" * W)
@@ -112,6 +126,17 @@ def render_text(data, show_snippets=False):
         sign = "+" if d["net"] >= 0 else ""
         lines.append(f"- Net change: {sign}{d['net']} lines")
         lines.append("")
+        if d["files"]:
+            lines.append("CHANGED FILES:")
+            for f in d["files"]:
+                name = f["path"]
+                if f["status"] == "renamed":
+                    name = f"{f['path_before']} -> {f['path']}"
+                lines.append(f"  {f['status']:<9} +{f['added']:<5} -{f['removed']:<5} {name}")
+            lines.append("")
+        else:
+            lines.append("No changes found.")
+            lines.append("")
     lines.append(f"- Total lines: {s['total_lines']} ({s['code_lines']} code)")
     lines.append(f"- Functions: {s['functions']}  Classes: {s['classes']}")
     lines.append(f"- Rough complexity score: {s['complexity']}")
@@ -121,10 +146,14 @@ def render_text(data, show_snippets=False):
     lines.append("")
 
     c = data["counts"]
-    lines.append(f"BUGS FOUND: {data['bugs_found']}")
+    scope = " (on changed lines)" if "diff" in data and data["diff"]["issues_on_unchanged_lines"] else ""
+    lines.append(f"BUGS FOUND{scope}: {data['bugs_found']}")
     lines.append(f"├─ Critical: {c[CRITICAL]}")
     lines.append(f"├─ Warning:  {c[WARNING]}")
     lines.append(f"└─ Info:     {c[INFO]}")
+    if "diff" in data and data["diff"]["issues_on_unchanged_lines"]:
+        lines.append(f"({data['diff']['issues_on_unchanged_lines']} more in unchanged lines of these files; "
+                     f"use --all-lines to include them)")
     lines.append("")
 
     if data["top_priorities"]:
@@ -155,6 +184,14 @@ def render_text(data, show_snippets=False):
             lines.append(f"Confidence: {i['confidence']}")
             if i["snippet"]:
                 lines.append("  " + i["snippet"].replace("\n", "\n  "))
+        lines.append("")
+
+    if show_diff and "diff" in data and data["diff"]["files"]:
+        lines.append("-" * W)
+        lines.append("DIFF:")
+        for f in data["diff"]["files"]:
+            lines.append("")
+            lines.append(f["unified"].rstrip("\n") or f"(no text diff for {f['path']}: {f['status']})")
         lines.append("")
 
     lines.append("=" * W)
@@ -192,6 +229,15 @@ _HTML_TEMPLATE = """<!doctype html>
   .badge.Critical {{ background: color-mix(in srgb, #d64545 20%, transparent); }}
   .badge.Warning {{ background: color-mix(in srgb, #c9891a 20%, transparent); }}
   .badge.Info {{ background: color-mix(in srgb, #3574c9 20%, transparent); }}
+  details {{ margin-bottom: 0.5rem; }}
+  summary {{ cursor: pointer; font-family: ui-monospace, monospace; font-size: 0.85rem; }}
+  pre.diff {{ overflow-x: auto; font-size: 0.8rem; padding: 0.5rem; border-radius: 6px;
+             background: color-mix(in srgb, CanvasText 5%, transparent); }}
+  pre.diff .add {{ background: color-mix(in srgb, #2da44e 22%, transparent); display: block; }}
+  pre.diff .del {{ background: color-mix(in srgb, #d64545 22%, transparent); display: block; }}
+  pre.diff .hunk {{ color: GrayText; display: block; }}
+  pre.diff .ctx {{ display: block; }}
+  .note {{ color: GrayText; font-size: 0.85rem; }}
 </style>
 </head>
 <body>
@@ -206,6 +252,8 @@ _HTML_TEMPLATE = """<!doctype html>
   {diff_cards}
 </div>
 
+{scope_note}
+{changed_files}
 <h2>Top priorities</h2>
 {top_rows}
 
@@ -244,6 +292,27 @@ def render_html(data):
         for i in data["top_priorities"]
     ) + "</ol>" if data["top_priorities"] else "<p>None.</p>"
 
+    scope_note = ""
+    changed_files = ""
+    if "diff" in data:
+        hidden = data["diff"]["issues_on_unchanged_lines"]
+        if hidden:
+            scope_note = (f'<p class="note">Showing issues on changed lines only. {hidden} more in unchanged '
+                          f'lines of these files (run with --all-lines to include them).</p>')
+        blocks = []
+        for f in data["diff"]["files"]:
+            body = []
+            for ln in f["unified"].splitlines():
+                cls = ("hunk" if ln.startswith("@@") else
+                       "" if ln.startswith(("+++", "---")) else
+                       "add" if ln.startswith("+") else "del" if ln.startswith("-") else "")
+                body.append(f'<span class="{cls or "ctx"}">{_esc(ln) or " "}</span>')
+            blocks.append(
+                f'<details><summary>{_esc(f["status"])} +{f["added"]} -{f["removed"]} '
+                f'{_esc(f["path"])}</summary><pre class="diff">{"".join(body) or "(no text diff)"}</pre></details>'
+            )
+        changed_files = "<h2>Changed files</h2>" + ("".join(blocks) or "<p>No changes found.</p>")
+
     suggestion_items = "".join(f"<li>{_esc(s)}</li>" for s in data["suggestions"]) or "<li>None.</li>"
 
     all_rows = "".join(
@@ -261,6 +330,8 @@ def render_html(data):
         bugs_found=data["bugs_found"],
         n_critical=c[CRITICAL], n_warning=c[WARNING], n_info=c[INFO],
         diff_cards=diff_cards,
+        scope_note=scope_note,
+        changed_files=changed_files,
         top_rows=top_rows,
         suggestion_items=suggestion_items,
         all_rows=all_rows or '<tr><td colspan="7">No issues found.</td></tr>',

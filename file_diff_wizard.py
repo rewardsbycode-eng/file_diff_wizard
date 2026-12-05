@@ -14,7 +14,7 @@ Examples:
   ./file_diff_wizard.py app.py utils.py              # audit up to 4 files
   ./file_diff_wizard.py ./myproject                  # scan a whole project directory
   ./file_diff_wizard.py old.py new.py --diff         # compare two file versions
-  ./file_diff_wizard.py ./myproject --git            # diff working tree vs HEAD
+  ./file_diff_wizard.py ./myproject --git            # diff working tree (incl. new files) vs HEAD
   ./file_diff_wizard.py ./myproject --git --staged   # diff staged changes vs HEAD
   ./file_diff_wizard.py ./myproject --format html --output report.html
 """
@@ -76,6 +76,12 @@ def build_arg_parser():
     p.add_argument("--git", action="store_true",
                    help="Diff the given repo path's working tree against HEAD using git.")
     p.add_argument("--staged", action="store_true", help="With --git, diff staged changes instead of the working tree.")
+    p.add_argument("--no-untracked", action="store_true",
+                   help="With --git, leave out new files that haven't been added to git yet.")
+    p.add_argument("--all-lines", action="store_true",
+                   help="With --diff/--git, report issues anywhere in the changed files, not only on changed lines.")
+    p.add_argument("--show-diff", action="store_true",
+                   help="With --diff/--git, print the line-by-line diff in text output.")
     p.add_argument("--format", choices=["text", "json", "html"], default="text", help="Output format (default: text).")
     p.add_argument("--output", metavar="PATH", help="Write the report to a file instead of stdout.")
     p.add_argument("--max-files", type=int, default=200, help="Cap files analyzed in a directory scan (default: 200).")
@@ -105,6 +111,10 @@ def main(argv=None):
         parser.error("--staged only works together with --git.")
     if args.git and args.diff:
         parser.error("--git and --diff can't be used together.")
+    if args.no_untracked and not args.git:
+        parser.error("--no-untracked only works together with --git.")
+    if (args.all_lines or args.show_diff) and not (args.git or args.diff):
+        parser.error("--all-lines and --show-diff only work together with --diff or --git.")
 
     min_severity = args.min_severity.capitalize()
     min_confidence = args.min_confidence.capitalize()
@@ -113,30 +123,44 @@ def main(argv=None):
     warnings = []
 
     if args.git:
-        repo_path = args.paths[0] if args.paths else "."
+        if len(args.paths) != 1:
+            parser.error("--git takes exactly one path (the repository or a folder inside it).")
         try:
-            diff_result = diff_analyzer.diff_git(repo_path, staged=args.staged)
+            diff_result = diff_analyzer.diff_git(args.paths[0], staged=args.staged,
+                                                 include_untracked=not args.no_untracked)
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return EXIT_ERROR
-        files, w = scanner.resolve_targets([repo_path], max_files=args.max_files, force=True)
-        warnings.extend(w)
     elif args.diff:
         if len(args.paths) != 2:
             parser.error("--diff requires exactly two paths (before and after).")
         a, b = args.paths
+        for path in (a, b):
+            if not os.path.exists(path):
+                parser.error(f"path not found: {path}")
         if os.path.isdir(a) and os.path.isdir(b):
             diff_result = diff_analyzer.diff_directories(a, b)
-            files, w = scanner.resolve_targets([b], max_files=args.max_files, force=True)
-        else:
+        elif os.path.isfile(a) and os.path.isfile(b):
             diff_result = diff_analyzer.diff_files(a, b)
-            files, w = scanner.resolve_targets([b], max_files=args.max_files, force=True)
-        warnings.extend(w)
+        else:
+            parser.error("--diff needs two files or two directories, not one of each.")
     else:
         files, w = scanner.resolve_targets(args.paths, max_files=args.max_files, force=args.force)
         warnings.extend(w)
 
-    if not files:
+    changed_lines = None
+    if diff_result is not None:
+        # Only analyze files that changed and still exist, not the whole project.
+        files = [fd.after_path_on_disk for fd in diff_result.file_diffs
+                 if fd.after_path_on_disk and scanner.is_source_file(fd.after_path_on_disk)]
+        if len(files) > args.max_files:
+            warnings.append(f"{len(files)} changed source files; analyzing the first {args.max_files} "
+                            f"(use --max-files to raise this).")
+            files = files[:args.max_files]
+        if not args.all_lines:
+            changed_lines = diff_result.changed_lines_by_path()
+
+    if not files and diff_result is None:
         for w in warnings:
             print(f"note: {w}", file=sys.stderr)
         print("error: no source files found to analyze.", file=sys.stderr)
@@ -144,9 +168,16 @@ def main(argv=None):
 
     issues, proj_summary = analyze_files(files)
 
+    hidden = 0
+    if changed_lines is not None:
+        kept = [i for i in issues if i.line in changed_lines.get(os.path.abspath(i.file), ())]
+        hidden = len(issues) - len(kept)
+        issues = kept
+
     data = report.build_report_data(
         files=files, issues=issues, project_summary=proj_summary, diff_result=diff_result,
         top_n=args.top, min_severity=min_severity, min_confidence=min_confidence, warnings=warnings,
+        hidden_unchanged=hidden,
     )
 
     if args.format == "json":
@@ -154,7 +185,7 @@ def main(argv=None):
     elif args.format == "html":
         output = report.render_html(data)
     else:
-        output = report.render_text(data, show_snippets=args.details)
+        output = report.render_text(data, show_snippets=args.details, show_diff=args.show_diff)
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
